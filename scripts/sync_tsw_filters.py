@@ -49,106 +49,89 @@ def fetch(url: str, timeout: float = FETCH_TIMEOUT_S, attempts: int = FETCH_ATTE
     raise last_err
 
 
-def parse_listing_meta(html: str) -> dict[int, dict[str, str]]:
-    """
-    Parse the listing page table (#table-filters): filter id -> title, author, last_update
-    (columns Title, Author, Last update on https://tsw.vn.cz/filters/?mode=show).
-    """
+def script_json(html: str, element_id: str) -> object | None:
+    """Return the JSON held by <script type="application/json" id="...">, if present."""
 
-    class ListingTableParser(HTMLParser):
+    class ElementJSONParser(HTMLParser):
         def __init__(self) -> None:
             super().__init__(convert_charrefs=True)
-            self.by_id: dict[int, dict[str, str]] = {}
-            self._in_tbody = False
-            self._in_tr = False
-            self._td = 0
-            self._in_title_a = False
-            self._pending_id: int | None = None
-            self._title_buf: list[str] = []
-            self._row_id: int | None = None
-            self._row_title = ""
-            self._in_author_td = False
-            self._author_buf: list[str] = []
-            self._in_last_update_td = False
-            self._last_update_buf: list[str] = []
-
-        def _reset_row(self) -> None:
-            self._td = 0
-            self._in_title_a = False
-            self._pending_id = None
-            self._title_buf = []
-            self._row_id = None
-            self._row_title = ""
-            self._in_author_td = False
-            self._author_buf = []
-            self._in_last_update_td = False
-            self._last_update_buf = []
+            self.found = False
+            self._capturing = False
+            self._chunks: list[str] = []
 
         def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-            attrs_d = {k: v or "" for k, v in attrs}
-            if tag == "tbody":
-                self._in_tbody = True
-            if not self._in_tbody:
+            if self.found or tag != "script":
                 return
-            if tag == "tr":
-                self._reset_row()
-                self._in_tr = True
-            elif tag == "td" and self._in_tr:
-                self._td += 1
-                if self._td == 5:
-                    self._in_author_td = True
-                    self._author_buf = []
-                elif self._td == 6:
-                    self._in_last_update_td = True
-                    self._last_update_buf = []
-            elif tag == "a" and self._in_tr and self._td == 1:
-                href = attrs_d.get("href", "")
-                m = re.search(r"mode=view&id=(\d+)", href, re.I)
-                if m:
-                    self._pending_id = int(m.group(1))
-                    self._in_title_a = True
-                    self._title_buf = []
+            if dict(attrs).get("id") == element_id:
+                self.found = True
+                self._capturing = True
 
         def handle_endtag(self, tag: str) -> None:
-            if tag == "tbody":
-                self._in_tbody = False
-            if not self._in_tr and tag != "tbody":
-                return
-            if tag == "a" and self._in_title_a:
-                self._in_title_a = False
-                self._row_id = self._pending_id
-                self._row_title = "".join(self._title_buf).strip()
-                self._title_buf = []
-            elif tag == "td" and self._in_author_td:
-                author = "".join(self._author_buf).strip()
-                if self._row_id is not None:
-                    self.by_id[self._row_id] = {
-                        "title": self._row_title,
-                        "author": author,
-                    }
-                self._in_author_td = False
-                self._author_buf = []
-            elif tag == "td" and self._in_last_update_td:
-                last_update = "".join(self._last_update_buf).strip()
-                if self._row_id is not None and self._row_id in self.by_id:
-                    self.by_id[self._row_id]["last_update"] = last_update
-                self._in_last_update_td = False
-                self._last_update_buf = []
-            elif tag == "tr" and self._in_tr:
-                self._in_tr = False
-                self._reset_row()
+            if tag == "script":
+                self._capturing = False
 
         def handle_data(self, data: str) -> None:
-            if self._in_title_a:
-                self._title_buf.append(data)
-            elif self._in_author_td:
-                self._author_buf.append(data)
-            elif self._in_last_update_td:
-                self._last_update_buf.append(data)
+            if self._capturing:
+                self._chunks.append(data)
 
-    parser = ListingTableParser()
+        def text(self) -> str:
+            return "".join(self._chunks)
+
+    parser = ElementJSONParser()
     parser.feed(html)
-    return parser.by_id
+    if not parser.found:
+        return None
+    raw = parser.text().strip()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"#{element_id} does not hold valid JSON: {e}") from e
+
+
+def row_text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def parse_listing_meta(html: str) -> dict[int, dict[str, str]]:
+    """
+    Parse the listing page's embedded filters payload (#fxData): filter id -> title, author, last_update.
+
+    The Filter Exchange renders its table client-side from that JSON (filters.js / rank-table.js), so
+    the listing markup has no rows to scrape. Positional rows are named by the payload's "fields"
+    list, which keeps the mapping stable when columns are added or reordered.
+    """
+    payload = script_json(html, "fxData")
+    if not isinstance(payload, dict):
+        return {}
+    fields = payload.get("fields")
+    rows = payload.get("rows")
+    if not isinstance(fields, list) or not isinstance(rows, list):
+        return {}
+
+    by_id: dict[int, dict[str, str]] = {}
+    for raw in rows:
+        if not isinstance(raw, list):
+            continue
+        row = dict(zip(fields, raw))
+        try:
+            fid = int(row["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        meta = {
+            "title": row_text(row.get("title")),
+            "author": row_text(row.get("user")),
+        }
+        day = row.get("day")
+        if isinstance(day, str) and day.strip():
+            meta["last_update"] = day.strip()
+        else:
+            updated = row.get("updated")
+            if isinstance(updated, (int, float)):
+                meta["last_update"] = datetime.fromtimestamp(updated, timezone.utc).date().isoformat()
+        by_id[fid] = meta
+    return by_id
 
 
 def load_previous_manifest(path: Path) -> dict:
@@ -257,11 +240,16 @@ def write_json(path: Path, data: object) -> bool:
 def main() -> None:
     raw = fetch(LIST_URL)
     text = raw.decode("utf-8", errors="replace")
-    ids = sorted({int(m.group(1)) for m in ID_RE.finditer(text)})
-    if not ids:
-        raise SystemExit("No filter ids found on listing page; HTML layout may have changed.")
-
     listing_meta = parse_listing_meta(text)
+    ids = sorted(listing_meta)
+    if not ids:
+        # Older layouts also linked every filter with ?mode=view&id= in the table markup.
+        ids = sorted({int(m.group(1)) for m in ID_RE.finditer(text)})
+    if not ids:
+        raise SystemExit(
+            "No filters found on the listing page: #fxData is missing, null or empty and there "
+            "are no ?mode=view&id= links; the page layout may have changed."
+        )
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     filters_dir = OUT_DIR / FILTERS_SUB
